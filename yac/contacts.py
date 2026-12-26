@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import re
 import warnings
+from itertools import islice
 from pathlib import Path
 
 
@@ -26,16 +27,37 @@ def normalize_phone(value) -> str:
     return digits if 11 <= len(digits) <= 15 else ""
 
 
-def _rows(path: Path):
+def _csv_delimiter(stream, email_names, phone_names):
+    # Запятые могут быть и в заголовках, и в каждой сумме. Проверяем поля
+    # через тот же CSV-парсер, который затем прочитает весь файл.
+    candidates = {}
+    for delimiter in ",;\t":
+        stream.seek(0)
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
+        try:
+            header = [h.strip().casefold() for h in next(reader, ())]
+            if email_names.isdisjoint(header):
+                continue
+            if len(header) == 1:
+                return delimiter
+            consistent = sum(len(row) == len(header) for row in islice(reader, 10))
+        except csv.Error:
+            continue
+        candidates[delimiter] = (consistent, not phone_names.isdisjoint(header))
+    if not candidates:
+        raise ConversionError("Укажите однозначное имя колонки через --email-col.")
+    best = max(candidates.values())
+    if list(candidates.values()).count(best) > 1:
+        raise ConversionError("Не удалось однозначно определить разделитель CSV.")
+    return max(candidates, key=candidates.get)
+
+
+def _rows(path: Path, email_names, phone_names):
     suffix = path.suffix.lower()
     if suffix == ".csv":
         with path.open(encoding="utf-8-sig", newline="") as stream:
-            header = stream.readline()
+            delimiter = _csv_delimiter(stream, email_names, phone_names)
             stream.seek(0)
-            try:
-                delimiter = csv.Sniffer().sniff(header, delimiters=",;\t").delimiter
-            except csv.Error:
-                delimiter = ","
             yield from csv.reader(stream, delimiter=delimiter, strict=True)
     elif suffix == ".xlsx":
         import openpyxl
@@ -61,10 +83,9 @@ def _rows(path: Path):
         raise ConversionError("Поддерживаются только .csv, .xlsx и .parquet.")
 
 
-def _column(headers, override, aliases, flag, required=True):
-    names = {override.strip().casefold()} if override is not None else aliases
+def _column(headers, names, flag, required=True):
     matches = [i for i, name in enumerate(headers) if name in names]
-    if not matches and not required and override is None:
+    if not matches and not required:
         return None
     if len(matches) != 1:
         raise ConversionError(f"Укажите однозначное имя колонки через {flag}.")
@@ -74,21 +95,22 @@ def _column(headers, override, aliases, flag, required=True):
 def read_contacts(path: Path, email_col: str | None, phone_col: str | None):
     contacts = {}
     total = empty = invalid = duplicates = invalid_phone = 0
-    rows = _rows(path)
+    email_names = (
+        {email_col.strip().casefold()}
+        if email_col is not None
+        else {"email", "e-mail", "эл. почта", "эл.почта", "электронная почта", "почта"}
+    )
+    phone_names = (
+        {phone_col.strip().casefold()}
+        if phone_col is not None
+        else {"phone", "телефон", "телефония", "номер телефона", "мобильный телефон"}
+    )
+    rows = _rows(path, email_names, phone_names)
     try:
         headers = [str(h).strip().casefold() for h in next(rows, ())]
-        email_idx = _column(
-            headers,
-            email_col,
-            {"email", "e-mail", "эл. почта", "эл.почта", "электронная почта", "почта"},
-            "--email-col",
-        )
+        email_idx = _column(headers, email_names, "--email-col")
         phone_idx = _column(
-            headers,
-            phone_col,
-            {"phone", "телефон", "телефония", "номер телефона", "мобильный телефон"},
-            "--phone-col",
-            required=False,
+            headers, phone_names, "--phone-col", required=phone_col is not None
         )
         if phone_idx == email_idx:
             raise ConversionError("Для email и телефона нужны разные колонки.")

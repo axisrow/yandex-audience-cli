@@ -1,5 +1,6 @@
 """Локальная подготовка CRM и проверка multipart без сети."""
 
+import csv
 import inspect
 import json
 import subprocess
@@ -45,8 +46,6 @@ def test_convert_formats(tmp_path, ext):
         ["b@x.test", None],
     ]
     if ext == "csv":
-        import csv
-
         with src.open("w", encoding="utf-8-sig", newline="") as stream:
             csv.writer(stream, delimiter=";").writerows([headers, *rows])
     elif ext == "xlsx":
@@ -220,3 +219,43 @@ def test_xlsx_date_warning_does_not_expose_contacts(tmp_path):
         assert "79104564177" not in stream
         assert "private@example.test" not in stream
     assert json.loads(result.stdout)["invalid_phone"] == 1
+
+
+@pytest.mark.parametrize("delimiter", [",", ";", "\t"])
+@pytest.mark.parametrize("amount", ["100", "100,50"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_csv_separator_with_punctuation(tmp_path, delimiter, amount, explicit):
+    src = tmp_path / "sales.csv"
+    dest = tmp_path / "out.csv"
+    with src.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.writer(stream, delimiter=delimiter)
+        writer.writerow(["Email", "Телефон", "Сумма, руб."])
+        for i in range(100):
+            writer.writerow([f"{i}@x.test", "79104564177", amount])
+    args = ["--email-col", "Email", "--phone-col", "Телефон"] if explicit else []
+    result = convert(src, dest, *args)
+    assert result.exit_code == 0, result.stderr
+    assert dest.read_text(encoding="utf-8").splitlines() == [
+        "email,phone",
+        *[f"{i}@x.test,79104564177" for i in range(100)],
+    ]
+
+
+def test_csv_separator_checks_row_width(tmp_path):
+    src = tmp_path / "contacts.csv"
+    dest = tmp_path / "out.csv"
+    # Оба разделителя дают колонку Email, но только один подходит для данных.
+    src.write_text("Email;Имя,Email,Город\na@x;Иван\n", encoding="utf-8")
+    result = convert(src, dest, "--min-records", "1")
+    assert result.exit_code == 0, result.stderr
+    assert dest.read_text(encoding="utf-8") == "email,phone\na@x,\n"
+
+
+def test_ambiguous_csv_separator_is_rejected(tmp_path):
+    src = tmp_path / "contacts.csv"
+    dest = tmp_path / "out.csv"
+    src.write_text("Email;Имя,Email,Город\na@x;Иван,b@x,Москва\n", encoding="utf-8")
+    result = convert(src, dest, "--min-records", "1")
+    assert result.exit_code == 1
+    assert "разделитель" in result.stderr
+    assert not dest.exists()
