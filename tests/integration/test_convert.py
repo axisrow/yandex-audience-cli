@@ -1,6 +1,8 @@
 """Локальная подготовка CRM и проверка multipart без сети."""
 
 import json
+import subprocess
+import sys
 
 import httpx
 import openpyxl
@@ -145,7 +147,6 @@ def test_bad_columns(tmp_path, header, args):
 
 
 def test_missing_extra(tmp_path, monkeypatch):
-    import sys
 
     monkeypatch.setitem(sys.modules, "openpyxl", None)
     src = tmp_path / "contacts.xlsx"
@@ -164,3 +165,53 @@ def test_unreadable_input(tmp_path, ext):
     assert result.exit_code == 1
     assert "private" not in result.stderr
     assert not dest.exists()
+
+
+def test_explicit_international_prefix(tmp_path):
+    src = tmp_path / "contacts.csv"
+    dest = tmp_path / "out.csv"
+    src.write_text(
+        "email,phone\na@x,+81 3 1234 5678\nb@x,8 999 123 45 67\n",
+        encoding="utf-8",
+    )
+    assert convert(src, dest, "--min-records", "2").exit_code == 0
+    assert dest.read_text(encoding="utf-8").splitlines() == [
+        "email,phone",
+        "a@x,81312345678",
+        "b@x,79991234567",
+    ]
+
+
+def test_xlsx_date_warning_does_not_expose_contacts(tmp_path):
+    src = tmp_path / "contacts.xlsx"
+    dest = tmp_path / "out.csv"
+    book = openpyxl.Workbook()
+    book.active.append(["Email", "Phone"])
+    book.active.append(["private@example.test", 79104564177])
+    book.active["B2"].number_format = "yyyy-mm-dd"
+    book.save(src)
+
+    # Отдельный процесс, чтобы pytest не перехватил предупреждения вместо stderr.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-W",
+            "always",
+            "-m",
+            "yac",
+            "segments",
+            "convert",
+            str(src),
+            "-o",
+            str(dest),
+            "--min-records",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for stream in (result.stdout, result.stderr):
+        assert "79104564177" not in stream
+        assert "private@example.test" not in stream
+    assert json.loads(result.stdout)["invalid_phone"] == 1

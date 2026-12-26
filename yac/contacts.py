@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import re
+import warnings
 from pathlib import Path
 
 
@@ -17,10 +18,11 @@ def normalize_phone(value) -> str:
     if re.fullmatch(r"\+?[0-9]+\.0+", raw):
         raw = raw.split(".")[0]
     digits = re.sub("[^0-9]", "", raw)
-    if len(digits) == 11 and digits.startswith("8"):
-        digits = "7" + digits[1:]
-    elif len(digits) == 10 and digits.startswith("9"):
-        digits = "7" + digits
+    if not raw.startswith("+"):
+        if len(digits) == 11 and digits.startswith("8"):
+            digits = "7" + digits[1:]
+        elif len(digits) == 10 and digits.startswith("9"):
+            digits = "7" + digits
     return digits if 11 <= len(digits) <= 15 else ""
 
 
@@ -38,11 +40,16 @@ def _rows(path: Path):
     elif suffix == ".xlsx":
         import openpyxl
 
-        book = openpyxl.load_workbook(path, read_only=True, data_only=True)
-        try:
-            yield from book.worksheets[0].values
-        finally:
-            book.close()
+        # Предупреждения парсера могут содержать значения ячеек с контактами.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", category=UserWarning, module=r"^openpyxl(\.|$)"
+            )
+            book = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            try:
+                yield from book.worksheets[0].values
+            finally:
+                book.close()
     elif suffix == ".parquet":
         import pyarrow.parquet as pq
 
