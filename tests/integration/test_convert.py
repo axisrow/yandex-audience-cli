@@ -1,0 +1,166 @@
+"""Локальная подготовка CRM и проверка multipart без сети."""
+
+import json
+
+import httpx
+import openpyxl
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import respx
+from typer.testing import CliRunner
+
+from yac import app
+
+pytestmark = pytest.mark.integration
+runner = CliRunner()
+
+
+def convert(source, dest, *args):
+    return runner.invoke(
+        app,
+        ["segments", "convert", str(source), "-o", str(dest), *args],
+        env={"YANDEX_AUDIENCE_TOKEN": ""},
+    )
+
+
+@pytest.mark.parametrize("ext", ["csv", "xlsx", "parquet"])
+def test_convert_formats(tmp_path, ext):
+    src = tmp_path / f"contacts.{ext}"
+    dest = tmp_path / "out.csv"
+    headers = [" Эл. почта ", "Телефония"]
+    rows = [
+        [" A@X.TEST ", 79104564177.0],
+        ["a@x.test", 89991234567.0],
+        [None, None],
+        ["invalid", None],
+        ["я@x.test", 123.0],
+        ["b@x.test", None],
+    ]
+    if ext == "csv":
+        import csv
+
+        with src.open("w", encoding="utf-8-sig", newline="") as stream:
+            csv.writer(stream, delimiter=";").writerows([headers, *rows])
+    elif ext == "xlsx":
+        book = openpyxl.Workbook()
+        book.active.append(headers)
+        for row in rows:
+            book.active.append(row)
+        book.save(src)
+    else:
+        pq.write_table(pa.table(dict(zip(headers, zip(*rows)))), src)
+
+    result = convert(src, dest, "--min-records", "3")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "input": 6,
+        "empty_email": 1,
+        "invalid_email": 1,
+        "duplicates": 1,
+        "unique": 3,
+        "with_phone": 1,
+        "invalid_phone": 1,
+    }
+    assert (
+        dest.read_text(encoding="utf-8")
+        == "email,phone\na@x.test,79104564177\nя@x.test,\nb@x.test,\n"
+    )
+
+
+def test_overrides_and_phone_rules(tmp_path):
+    src = tmp_path / "in.csv"
+    dest = tmp_path / "out.csv"
+    src.write_text(
+        "login,number\na@x,8 (999) 123-45-67\nb@x,9991234567\n"
+        "c@x,+44 1234567890\nd@x,123456789012345\ne@x,1234567890123456\n"
+        "f@x,1234567890\n",
+        encoding="utf-8",
+    )
+    args = ["--email-col", "login", "--phone-col", "number", "--min-records", "1"]
+    assert convert(src, dest, *args).exit_code == 0
+    assert dest.read_text(encoding="utf-8").splitlines() == [
+        "email,phone",
+        "a@x,79991234567",
+        "b@x,79991234567",
+        "c@x,441234567890",
+        "d@x,123456789012345",
+        "e@x,",
+        "f@x,",
+    ]
+    assert convert(src, dest, *args).exit_code == 1
+    assert convert(src, src, *args).exit_code == 1
+    assert src.read_text(encoding="utf-8").startswith("login,number")
+
+
+@respx.mock
+def test_minimum_then_upload(tmp_path):
+    src = tmp_path / "in.csv"
+    dest = tmp_path / "out.csv"
+    rows = "".join(f"{n}@x.test\n" for n in range(99))
+    src.write_text("Email\n" + rows + "0@x.test\nbad\n", encoding="utf-8")
+    result = convert(src, dest)
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["unique"] == 99
+    assert not dest.exists()
+    src.write_text("Email\n" + rows + "99@x.test\n", encoding="utf-8")
+    assert convert(src, dest).exit_code == 0
+    assert not respx.calls
+    route = respx.post("https://stub.test/v1/management/segments/upload_csv_file").mock(
+        return_value=httpx.Response(200, json={"segment": {"id": 2}})
+    )
+    result = runner.invoke(
+        app,
+        [
+            "--token",
+            "stub",
+            "--base-url",
+            "https://stub.test",
+            "segments",
+            "upload-csv-file",
+            str(dest),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert dest.read_bytes() in route.calls.last.request.content
+
+
+@pytest.mark.parametrize(
+    "header,args",
+    [
+        ("name,phone", []),
+        ("email,phone", ["--phone-col", "missing"]),
+        ("Email,E-mail", []),
+        ("email,phone", ["--phone-col", "email"]),
+    ],
+)
+def test_bad_columns(tmp_path, header, args):
+    src = tmp_path / "in.csv"
+    dest = tmp_path / "out.csv"
+    src.write_text(header + "\nprivate@example.test,123\n", encoding="utf-8")
+    result = convert(src, dest, "--min-records", "0", *args)
+    assert result.exit_code == 1
+    assert "private" not in result.output
+    assert not dest.exists()
+
+
+def test_missing_extra(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "openpyxl", None)
+    src = tmp_path / "contacts.xlsx"
+    src.touch()
+    result = convert(src, tmp_path / "out.csv")
+    assert result.exit_code == 1
+    assert "yandex-audience-cli[convert]" in result.stderr
+
+
+@pytest.mark.parametrize("ext", ["parquet", "xlsx", "json"])
+def test_unreadable_input(tmp_path, ext):
+    src = tmp_path / f"bad.{ext}"
+    src.write_bytes(b"private@example.test")
+    dest = tmp_path / "out.csv"
+    result = convert(src, dest)
+    assert result.exit_code == 1
+    assert "private" not in result.stderr
+    assert not dest.exists()

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 import typer
+from rich.markup import escape
 
 from ..api.segments import Segments
+from ..contacts import ConversionError, read_contacts, write_contacts
+from ..output import print_error
 from ..inputs import parse_data
 from ..render import render
 from ..context import get_state, handle_errors
@@ -245,3 +249,34 @@ def delete(ctx: typer.Context, segment_id: int = typer.Argument(...)) -> None:
 def reprocess(ctx: typer.Context, segment_id: int = typer.Argument(...)) -> None:
     """Переобработать (пересчитать) сегмент."""
     render(ctx, _segments(ctx).reprocess(segment_id, pretty=get_state(ctx).pretty))
+
+
+@app.command("convert")
+def convert(
+    ctx: typer.Context,
+    source: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    output: Path = typer.Option(..., "-o", "--output", help="Новый CSV-файл."),
+    email_col: Optional[str] = typer.Option(None, help="Заголовок колонки email."),
+    phone_col: Optional[str] = typer.Option(None, help="Заголовок колонки телефона."),
+    min_records: int = typer.Option(
+        100, min=0, help="Минимум уникальных валидных email."
+    ),
+) -> None:
+    """Локально подготовить CSV из CSV, XLSX или Parquet без загрузки в API."""
+    try:
+        contacts, report = read_contacts(source, email_col, phone_col)
+        render(ctx, report)
+        if len(contacts) < min_records:
+            raise ConversionError(
+                f"Нужно минимум {min_records} записей. CSV не создан."
+            )
+        write_contacts(output, contacts)
+    except ConversionError as exc:
+        print_error(escape(str(exc)))
+        raise typer.Exit(1)
+    except FileExistsError:
+        print_error("Выходной файл уже существует. Укажите другой путь.")
+        raise typer.Exit(1)
+    except OSError:
+        print_error("Не удалось записать CSV. Проверьте путь и права доступа.")
+        raise typer.Exit(1)
