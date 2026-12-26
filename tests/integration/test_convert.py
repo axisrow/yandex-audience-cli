@@ -1,5 +1,6 @@
 """Локальная подготовка CRM и проверка multipart без сети."""
 
+import inspect
 import json
 import subprocess
 import sys
@@ -15,7 +16,11 @@ from typer.testing import CliRunner
 from yac import app
 
 pytestmark = pytest.mark.integration
-runner = CliRunner()
+# До Click 8.2 потоки по умолчанию объединялись, затем параметр убрали.
+if "mix_stderr" in inspect.signature(CliRunner).parameters:
+    runner = CliRunner(mix_stderr=False)
+else:
+    runner = CliRunner()
 
 
 def convert(source, dest, *args):
@@ -142,7 +147,7 @@ def test_bad_columns(tmp_path, header, args):
     src.write_text(header + "\nprivate@example.test,123\n", encoding="utf-8")
     result = convert(src, dest, "--min-records", "0", *args)
     assert result.exit_code == 1
-    assert "private" not in result.output
+    assert "private" not in result.stdout + result.stderr
     assert not dest.exists()
 
 
